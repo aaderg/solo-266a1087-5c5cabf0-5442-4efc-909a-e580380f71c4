@@ -13,6 +13,9 @@ and several common aliases):
     DELETE /roots/{name}               delete a root (pin-aware GC)
     GET  /roots/{name}/export          child-first deduped frozen CBOR stream
     GET  /export[?root=name]           per-root or whole-store export
+    GET  /slice?root=name|sha&path=..  d9d9f8 chain + self-contained subtree
+    POST /slice                         accept a d9d9f8 slice package; only the
+                                        subtree is stored and bound to root
     GET  /stats                        physical / reachable net bytes
     POST /gc                           force garbage collection / reclaim
     GET  /healthz                      liveness
@@ -38,6 +41,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from cborio import MAGIC, CborError, TeeReader, BlockScanner
 from storage import Storage, ParsedBlock, RootNotFound, RequestConflict, now_iso
+from slice import (SLICE_MAGIC, SLICE_FORMAT, parse_path_value,
+                   validate_root_hash, validate_slice_bundle, SliceParamError)
 
 DEFAULT_MAX_BLOCK_BYTES = int(os.environ.get("BLOCKSTORE_DEFAULT_MAX_BLOCK_BYTES",
                                             str(64 * 1024 * 1024)))
@@ -179,6 +184,13 @@ FIELD_ALIASES: dict[str, list[str]] = {
         "root", "root_name", "rootName", "root-name", "rootname",
         "root_id", "rootId", "name", "root_name_",
     ],
+    "root_hash": [
+        "root_hash", "rootHash", "root-hash", "root_sha256", "rootSha256",
+        "root_sha", "rootSha", "root_digest", "rootDigest", "root_digest_sha256",
+        "origin_root_hash", "originRootHash", "chain_root_hash",
+        "slice_root_hash", "root_tip_hash", "tip_hash", "root_hash_hex",
+        "hash", "digest",
+    ],
     "max_block_bytes": [
         "max_block_bytes", "maxBlockBytes", "max_block_size", "maxBlockSize",
         "block_max_bytes", "blockMaxBytes", "max_block", "block_bytes",
@@ -197,6 +209,8 @@ HEADER_ALIAS = {
     "request_id": ["X-Request-Id", "X-Request-No", "X-Request-Number",
                    "X-Req-Id", "X-Id"],
     "root": ["X-Root-Name", "X-Root", "X-Root-Id", "X-RootName"],
+    "root_hash": ["X-Root-Hash", "X-Root-Sha256", "X-Root-Digest",
+                  "X-Origin-Root-Hash", "X-Chain-Root-Hash"],
     "max_block_bytes": ["X-Max-Block-Bytes", "X-Max-Block-Size",
                         "X-Block-Max-Bytes", "X-Max-Block-Length"],
     "max_depth": ["X-Max-Depth", "X-Nesting-Limit", "X-Max-Nesting",
@@ -247,6 +261,7 @@ def resolve_params(query: dict, headers, json_fields, form_fields) -> dict:
     out = {}
     out["request_id"] = _first_nonempty(sources, "request_id")
     out["root"] = _first_nonempty(sources, "root")
+    out["root_hash"] = _first_nonempty(sources, "root_hash")
     out["max_block_bytes"] = _first_nonempty(sources, "max_block_bytes")
     out["max_depth"] = _first_nonempty(sources, "max_depth")
     return out
@@ -425,6 +440,12 @@ class Handler(BaseHTTPRequestHandler):
                 payload["offset"] = exc.offset
                 payload["byte_offset"] = exc.offset
                 payload["offset_bytes"] = exc.offset
+        elif isinstance(exc, SliceParamError):
+            code_status = 400
+            payload = {"ok": False, "error": exc.message,
+                       "error_code": exc.code, "code": exc.code,
+                       "reason": exc.message, "message": exc.message,
+                       "detail": exc.message}
         elif isinstance(exc, RequestConflict):
             code_status = 409
             payload = {"ok": False, "error": str(exc),
@@ -533,6 +554,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_export(route[1], qflat)
             elif kind == "export_all":
                 self._handle_export(None, qflat)
+            elif kind == "slice_get":
+                self._handle_slice_get(qflat)
+            elif kind == "slice_get_hint":
+                self._handle_slice_get(qflat, root_hint=route[1])
+            elif kind == "slice_post":
+                hints = route[1] if len(route) > 1 and isinstance(route[1], dict) else {}
+                self._handle_slice_post(qflat, hints.get("root_hint"),
+                                         hints.get("request_hint"))
             elif kind == "gc":
                 self._handle_gc()
             elif kind == "upload":
@@ -555,7 +584,8 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 # A failure while reading/parsing the body may leave the
                 # connection unusable for keep-alive.
-                if isinstance(exc, (CborError, BadRequest, RequestConflict)):
+                if isinstance(exc, (CborError, BadRequest, SliceParamError,
+                                    RequestConflict, RootNotFound)):
                     pass
                 else:
                     self.close_connection = True
@@ -566,6 +596,8 @@ class Handler(BaseHTTPRequestHandler):
                        "block", "ingest", "put"}
     GC_SEGMENTS = {"gc", "reclaim", "garbage-collect", "garbage_collect",
                    "vacuum", "sweep"}
+    SLICE_SEGMENTS = {"slice", "slices", "slice-export", "slice_export",
+                      "sliceexport", "subtree", "subtree-export"}
 
     def _match_route(self, method: str, p: list[str]):
         # p has API prefixes stripped.  Returns a route tuple; the first
@@ -619,6 +651,12 @@ class Handler(BaseHTTPRequestHandler):
             if low in EXPORT:
                 return ("export_all",) if method in ("GET", "HEAD") else \
                     ("method_not_allowed", "GET")
+            if low in self.SLICE_SEGMENTS:
+                if method in ("GET", "HEAD"):
+                    return ("slice_get",)
+                if method in ("POST", "PUT"):
+                    return ("slice_post", {})
+                return ("method_not_allowed", "GET, POST")
             if low in GC:
                 return ("gc",) if method in ("POST", "GET") else \
                     ("method_not_allowed", "POST, GET")
@@ -669,6 +707,12 @@ class Handler(BaseHTTPRequestHandler):
                 return ("method_not_allowed", "GET, POST, DELETE")
             if al in EXPORT and method in ("GET", "HEAD"):
                 return ("export_root", b)  # /export/{root}
+            if al in self.SLICE_SEGMENTS:
+                if method in ("GET", "HEAD"):
+                    return ("slice_get_hint", b)  # /slice/{root}
+                if method in ("POST", "PUT"):
+                    return ("slice_post", {"root_hint": b})
+                return ("method_not_allowed", "GET, POST")
             if al in GC:
                 return ("gc",) if method in ("POST", "GET") else \
                     ("method_not_allowed", "POST, GET")
@@ -686,6 +730,12 @@ class Handler(BaseHTTPRequestHandler):
             action = p[2].lower()
             if action in EXPORT and method in ("GET", "HEAD"):
                 return ("export_root", name)
+            if action in self.SLICE_SEGMENTS:
+                if method in ("GET", "HEAD"):
+                    return ("slice_get_hint", name)
+                if method in ("POST", "PUT"):
+                    return ("slice_post", {"root_hint": name})
+                return ("method_not_allowed", "GET, POST")
             if action in HISTORY and method in ("GET", "HEAD"):
                 return ("root_commits", name)
             if action in DELETE_ACT and method == "POST":
@@ -702,6 +752,12 @@ class Handler(BaseHTTPRequestHandler):
             action = p[2].lower() if len(p) > 2 else ""
             if action in EXPORT and method in ("GET", "HEAD"):
                 return ("export_root", name)
+            if action in self.SLICE_SEGMENTS:
+                if method in ("GET", "HEAD"):
+                    return ("slice_get_hint", name)
+                if method in ("POST", "PUT"):
+                    return ("slice_post", {"root_hint": name})
+                return ("method_not_allowed", "GET, POST")
             if action in HISTORY and method in ("GET", "HEAD"):
                 return ("root_commits", name)
             if action in DELETE_ACT and method == "POST":
@@ -741,10 +797,14 @@ class Handler(BaseHTTPRequestHandler):
                 "delete_root": "DELETE /roots/{name}",
                 "export_root": "GET /roots/{name}/export",
                 "export_all": "GET /export",
+                "slice_get": "GET /slice?root={name|sha256}&path=[\"key\",0,true]",
+                "slice_post": "POST /slice?request_id=..&root=..&root_hash=..&path=[..] "
+                              "(body = d9d9f8 chain+subtree stream)",
                 "stats": "GET /stats",
                 "gc": "POST /gc",
                 "health": "GET /healthz",
             },
+            "slice_format": SLICE_FORMAT,
         })
 
     def _handle_health(self):
@@ -1057,6 +1117,313 @@ class Handler(BaseHTTPRequestHandler):
                                  gc_result.get("reclaimed_bytes"))
             except Exception:
                 traceback.print_exc()
+
+    # -- slice (/slice) ----------------------------------------------------
+
+    PATH_PARAM_KEYS = ("path", "path_json", "slice_path", "slicePath",
+                       "slice-path", "route", "selector", "hops", "path_array")
+
+    def _slice_path(self, query: dict, json_fields=None, form_fields=None):
+        """Resolve and validate the non-empty JSON-array ``path`` parameter
+        from a JSON envelope, a multipart field or the query string."""
+        sources = [json_fields or {}, form_fields or {}, query or {}]
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            for key in self.PATH_PARAM_KEYS:
+                if key in src and src[key] is not None and src[key] != "":
+                    return parse_path_value(src[key])
+        raise SliceParamError(
+            "SLICE_BAD_PATH",
+            "path is required: a non-empty JSON array of string/integer/"
+            "boolean map keys and non-negative integer array indices")
+
+    def _stream_plan(self, plan: dict, *, magic: bytes, format_name: str,
+                     root_label: str, extra_headers: dict | None = None,
+                     download_name: str | None = None):
+        """Write a frozen magic + ordered block plan with constant memory and
+        release the pin (with reclaim) when the response finishes."""
+        pid = plan["pin_id"]
+        chain_items = plan["chain"]
+        sub_items = plan["subtree"]
+        total = len(magic) + sum(int(s) for _sha, s in chain_items) \
+            + sum(int(s) for _sha, s in sub_items)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/cbor")
+            self.send_header("Content-Length", str(total))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Slice-Magic", magic.hex())
+            self.send_header("X-Export-Format", format_name)
+            self.send_header("X-Root-Name", quote(root_label, safe=""))
+            self.send_header("X-Root-Hash", plan["origin_hash"])
+            self.send_header("X-Target-Hash", plan["target_hash"])
+            self.send_header("X-Chain-Blocks", str(len(chain_items)))
+            self.send_header("X-Subtree-Blocks", str(len(sub_items)))
+            self.send_header("X-Block-Count",
+                             str(len(chain_items) + len(sub_items)))
+            self._cors()
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, str(v))
+            if download_name:
+                ascii_name = download_name.encode("ascii", "replace").decode("ascii") \
+                    .replace('"', "_")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{ascii_name}"; '
+                    f"filename*=UTF-8''{quote(download_name, safe='')}")
+            self.end_headers()
+
+            def write_all(data: bytes):
+                mv = memoryview(data)
+                sent = 0
+                while sent < len(data):
+                    n = self.wfile.write(mv[sent:])
+                    if not n:
+                        raise OSError("short write to client")
+                    sent += int(n)
+
+            if self.command != "HEAD":
+                write_all(magic)
+                for sha_hex, _size in chain_items:
+                    with open(self.store.block_path(sha_hex), "rb") as fh:
+                        while True:
+                            chunk = fh.read(1 << 16)
+                            if not chunk:
+                                break
+                            write_all(chunk)
+                for sha_hex, _size in sub_items:
+                    with open(self.store.block_path(sha_hex), "rb") as fh:
+                        while True:
+                            chunk = fh.read(1 << 16)
+                            if not chunk:
+                                break
+                            write_all(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                OSError) as e:
+            self.log_message("slice client gone: %s", e)
+            self.close_connection = True
+        finally:
+            try:
+                gc_result = self.store.finish_pin(pid)
+                self.log_message("slice %s finished, gc removed=%s reclaimed=%s",
+                                 pid[:8], gc_result.get("removed_blocks"),
+                                 gc_result.get("reclaimed_bytes"))
+            except Exception:
+                traceback.print_exc()
+
+    def _handle_slice_get(self, query: dict, root_hint=None):
+        root_key = root_hint
+        if root_key is None:
+            root_key = (query.get("root") or query.get("root_name")
+                         or query.get("name") or query.get("root_hash")
+                         or query.get("rootHash") or query.get("hash")
+                         or query.get("digest"))
+        if root_key is None or not str(root_key).strip():
+            # Spec: missing root selects 404.
+            raise RootNotFound("")
+        path = self._slice_path(query)
+        plan = self.store.prepare_slice_export(str(root_key).strip(), path)
+        if plan is None:
+            raise RootNotFound(str(root_key))
+        download = query.get("download") in ("1", "true", "yes")
+        dl_name = f"slice-{plan['root_name']}-{plan['target_hash'][:12]}.slice" \
+            if download else None
+        self._stream_plan(plan, magic=SLICE_MAGIC, format_name=SLICE_FORMAT,
+                           root_label=plan["root_name"], download_name=dl_name)
+
+    def _handle_slice_post(self, query: dict, root_hint=None,
+                          request_hint=None):
+        source, json_fields, form_fields = self._acquire_payload_source()
+        try:
+            params = resolve_params(query, self.headers, json_fields, form_fields)
+            if root_hint and not params["root"]:
+                params["root"] = root_hint
+            if request_hint and not params["request_id"]:
+                params["request_id"] = request_hint
+
+            request_id_raw = params["request_id"]
+            request_id = str(request_id_raw) if request_id_raw is not None \
+                else f"anon-{uuid.uuid4().hex[:12]}"
+            root = validate_root_name(params["root"])
+            max_block = parse_limit(params["max_block_bytes"], "max_block_bytes")
+            max_depth = parse_limit(params["max_depth"], "max_depth")
+            if max_block is None:
+                max_block = DEFAULT_MAX_BLOCK_BYTES
+            if max_depth is None:
+                max_depth = DEFAULT_MAX_DEPTH
+            if params["root_hash"] is None or params["root_hash"] == "":
+                raise SliceParamError(
+                    "BAD_ROOT_HASH",
+                    "root_hash is required: the SHA-256 of the first (root "
+                    "chain) block of the d9d9f8 slice package")
+            root_hash = validate_root_hash(params["root_hash"])
+            path = self._slice_path(query, json_fields, form_fields)
+
+            descriptor = {
+                "kind": "slice",
+                "root": root,
+                "root_hash": root_hash,
+                "path": path,
+                "max_block_bytes": max_block,
+                "max_depth": max_depth,
+            }
+
+            # Idempotency fast path for an already receipted request number.
+            existing = self.store.get_receipt(request_id)
+            if existing is not None:
+                body_hash = hashlib.sha256()
+                total = 0
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    body_hash.update(chunk)
+                    total += len(chunk)
+                descriptor["body_sha256"] = body_hash.hexdigest()
+                descriptor["body_length"] = total
+                old_desc = json.loads(existing["descriptor"])
+                if descriptor == old_desc:
+                    self.send_json(None, status=200,
+                                   raw_body=existing["receipt_json"].encode("utf-8"),
+                                   extra_headers={"X-Idempotent-Replay": "1",
+                                                  "X-Commit-Number": str(existing["seq"])})
+                    return
+                raise RequestConflict(
+                    request_id,
+                    f"request number {request_id!r} was already accepted as commit "
+                    f"{existing['seq']} with a different slice request or payload",
+                    existing_seq=int(existing["seq"]))
+
+            # Streaming strict validation + per-block staging (same encoding
+            # rules as /upload; the d9d9f8 slice magic replaces d9d9f7).
+            reader = TeeReader(source, hashlib.sha256())
+            magic = b""
+            while len(magic) < len(SLICE_MAGIC):
+                piece = reader.read(len(SLICE_MAGIC) - len(magic))
+                if not piece:
+                    break
+                magic += piece
+            if magic != SLICE_MAGIC:
+                source.drain()
+                raise CborError(
+                    "BAD_MAGIC",
+                    f"slice stream must start with d9d9f8; got "
+                    f"{magic.hex() or '<empty>'}", 0,
+                    extra={"expected": SLICE_MAGIC.hex(),
+                           "actual": magic.hex(), "expected_format": "slice-d9d9f8"})
+
+            blocks: list[ParsedBlock] = []
+            active_part: str | None = None
+            active_fh = None
+            try:
+                while not reader.at_end():
+                    start_offset = reader.count
+                    part_path = self.store.new_part_path()
+                    active_part = part_path
+                    fh = open(part_path, "wb")
+                    active_fh = fh
+                    block_hasher = hashlib.sha256()
+                    reader.block_out = fh
+                    reader.block_hasher = block_hasher
+                    scanner = BlockScanner(reader, max_block, max_depth)
+                    scan = scanner.scan()
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    fh.close()
+                    active_fh = None
+                    reader.block_out = None
+                    reader.block_hasher = None
+                    sha_hex = block_hasher.hexdigest()
+                    blocks.append(ParsedBlock(
+                        sha=sha_hex, digest=bytes.fromhex(sha_hex),
+                        size=scan.size, part_path=part_path,
+                        refs=scan.refs, start_offset=start_offset))
+                    active_part = None
+                if not blocks:
+                    raise CborError(
+                        "NO_BLOCKS",
+                        "slice stream has the d9d9f8 magic but contains no CBOR blocks",
+                        reader.count)
+            except CborError:
+                if active_fh is not None:
+                    try:
+                        active_fh.close()
+                    except OSError:
+                        pass
+                cleanup_paths = [pb.part_path for pb in blocks]
+                if active_part:
+                    cleanup_paths.append(active_part)
+                for p in cleanup_paths:
+                    try:
+                        if p and os.path.exists(p):
+                            os.unlink(p)
+                    except OSError:
+                        pass
+                source.drain()
+                raise
+
+            # Slice-specific structural verification: root digest binding,
+            # path continuity across the chain, closed child-first subtree,
+            # no duplicate / leftover blocks (all with body offsets).
+            try:
+                plan = validate_slice_bundle(blocks, root_hash, path)
+            except CborError:
+                # No block was adopted yet: remove every staged part so a
+                # rejected package leaves no tmp/ or catalog state behind.
+                for pb in blocks:
+                    try:
+                        if pb.part_path and os.path.exists(pb.part_path):
+                            os.unlink(pb.part_path)
+                    except OSError:
+                        pass
+                raise
+
+            descriptor["body_sha256"] = reader.body_hasher.hexdigest()
+            descriptor["body_length"] = reader.count
+
+            def receipt_builder(seq, new_count, dedup_count, hashes):
+                return {"ok": True, "status": "committed",
+                        "service": "cbor-block-store", "kind": "slice"}
+
+            result = self.store.commit_slice(
+                request_id=request_id, root=root, descriptor=descriptor,
+                sub_blocks=[blocks[i] for i in plan.sub_indices],
+                chain_count=len(plan.chain_indices),
+                origin_root_hash=root_hash, target_sha=plan.target_sha,
+                path=path, receipt_builder=receipt_builder)
+
+            # The ancestor chain is never cataloged; remove every staging part
+            # (subtree parts were renamed into the content store or unlinked
+            # as duplicates inside commit_slice).
+            for pb in blocks:
+                try:
+                    if os.path.exists(pb.part_path):
+                        os.unlink(pb.part_path)
+                except OSError:
+                    pass
+
+            if result.get("replay"):
+                self.send_json(None, raw_body=result["receipt_json"].encode("utf-8"),
+                               extra_headers={"X-Idempotent-Replay": "1"})
+            else:
+                receipt = result["receipt"]
+                self.send_json(receipt, status=200,
+                               extra_headers={"X-Commit-Number": str(receipt["commit"]),
+                                              "X-Request-Id": request_id,
+                                              "X-Root-Name": root,
+                                              "X-Slice-Target": plan.target_sha,
+                                              "X-Slice-Chain-Blocks":
+                                                  str(len(plan.chain_indices)),
+                                              "X-Slice-Subtree-Blocks":
+                                                  str(len(plan.sub_indices))})
+        except Exception:
+            # Drain a rejected body so keep-alive clients can read the error.
+            try:
+                source.drain()
+            except Exception:
+                pass
+            raise
 
 
 # ---------------------------------------------------------------------------

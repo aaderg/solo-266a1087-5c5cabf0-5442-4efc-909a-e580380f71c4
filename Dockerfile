@@ -13,7 +13,7 @@ WORKDIR /app
 COPY blockstore/ /app/
 
 RUN mkdir -p /data && \
-    python3 -m py_compile /app/cborio.py /app/storage.py /app/server.py && \
+    python3 -m py_compile /app/cborio.py /app/slice.py /app/storage.py /app/server.py && \
     rm -rf /app/__pycache__
 
 VOLUME ["/data"]

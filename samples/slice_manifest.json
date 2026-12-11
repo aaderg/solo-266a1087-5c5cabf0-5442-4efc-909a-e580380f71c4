@@ -1,0 +1,256 @@
+{
+  "magic": "d9d9f8",
+  "format": "d9d9f8 prefix + ancestor chain (root..target-parent in path cross order) + child-first deduped self-contained subtree; blocks obey the same strict deterministic RFC 8949 rules as d9d9f7 uploads",
+  "get": "GET /slice?root=<root name or 64-hex tip>&path=<non-empty JSON array of string/integer/boolean keys and non-negative int indices>",
+  "post": "POST /slice with query/headers/JSON-envelope params request_id, root (destination name), root_hash (SHA-256 of the first chain block), path (same JSON array), max_block_bytes, max_depth; raw body = slice file bytes",
+  "valid_bundles": [
+    {
+      "file": "slice/multihop_deep.slice",
+      "source_stream": "slice/multihop_source.stream",
+      "root": "slice-demo-deep",
+      "source_request_id": "sample-slice-deep-source",
+      "root_hash": "27b577f56fb804f8236666f83b62c91566c4d5ac8a0e9f745fdee0913fb0d5e4",
+      "path": [
+        "link",
+        7,
+        1,
+        true,
+        "final"
+      ],
+      "chain_count": 3,
+      "subtree_count": 3,
+      "get_params": {
+        "root": "slice-demo-deep",
+        "path": "[\"link\",7,1,true,\"final\"]"
+      },
+      "post_params": {
+        "request_id": "sample-slice-deep-import",
+        "root": "sample-recovered-deep",
+        "root_hash": "27b577f56fb804f8236666f83b62c91566c4d5ac8a0e9f745fdee0913fb0d5e4",
+        "path": "[\"link\",7,1,true,\"final\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      },
+      "description": "five-hop path with string/int/bool keys and an array index, three Tag-42 block crosses, excluded side branches"
+    },
+    {
+      "file": "slice/minimal.slice",
+      "source_stream": null,
+      "root": "slice-minimal",
+      "source_request_id": null,
+      "root_hash": "72c14853e4b1ff8cecbc39cf733a1e0fe04e53b796eddfd83b5c9677a509af53",
+      "path": [
+        "t"
+      ],
+      "chain_count": 1,
+      "subtree_count": 1,
+      "get_params": {
+        "root": "slice-minimal",
+        "path": "[\"t\"]"
+      },
+      "post_params": {
+        "request_id": "sample-slice-mini-import",
+        "root": "sample-recovered-mini",
+        "root_hash": "72c14853e4b1ff8cecbc39cf733a1e0fe04e53b796eddfd83b5c9677a509af53",
+        "path": "[\"t\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      },
+      "description": "minimal one-hop slice: root map key 't' -> Tag42 leaf"
+    }
+  ],
+  "malformed": [
+    {
+      "file": "slice/malformed/bad_magic.bin",
+      "bytes": 4,
+      "expected_status": 400,
+      "expected_code": "BAD_MAGIC",
+      "expected_offset": 0,
+      "description": "slice body does not start with d9d9f8",
+      "post_params": {
+        "request_id": "sample-slice-bad-magic",
+        "root": "sample-bad-root",
+        "root_hash": "27b577f56fb804f8236666f83b62c91566c4d5ac8a0e9f745fdee0913fb0d5e4",
+        "path": "[\"link\",7,1,true,\"final\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/noncanonical_uint.bin",
+      "bytes": 5,
+      "expected_status": 400,
+      "expected_code": "NON_CANONICAL",
+      "expected_offset": 3,
+      "description": "block uses 18 01 instead of inline 01 (original encoding rules)",
+      "post_params": {
+        "request_id": "sample-slice-noncanon",
+        "root": "sample-bad-root",
+        "root_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "[\"x\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/truncated_uint32.bin",
+      "bytes": 6,
+      "expected_status": 400,
+      "expected_code": "TRUNCATED",
+      "expected_offset": 6,
+      "description": "truncated CBOR uint32 argument",
+      "post_params": {
+        "request_id": "sample-slice-trunc",
+        "root": "sample-bad-root",
+        "root_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "[\"x\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/oversized_block.bin",
+      "bytes": 1011,
+      "expected_status": 400,
+      "expected_code": "BLOCK_TOO_LARGE",
+      "expected_offset": 67,
+      "description": "single block (~1006 bytes) exceeds max_block_bytes=64",
+      "post_params": {
+        "request_id": "sample-slice-oversize",
+        "root": "sample-bad-root",
+        "root_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "[\"x\"]",
+        "max_block_bytes": "64",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/indefinite_array.bin",
+      "bytes": 6,
+      "expected_status": 400,
+      "expected_code": "INDEFINITE_LENGTH",
+      "expected_offset": 3,
+      "description": "indefinite-length array is forbidden",
+      "post_params": {
+        "request_id": "sample-slice-indef",
+        "root": "sample-bad-root",
+        "root_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "[\"x\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/minimal.slice",
+      "bytes": 47,
+      "expected_status": 400,
+      "expected_code": "SLICE_ROOT_HASH_MISMATCH",
+      "expected_offset": 3,
+      "description": "declared root_hash (11..11) != first chain block digest",
+      "post_params": {
+        "request_id": "sample-slice-rh-mismatch",
+        "root": "sample-bad-root",
+        "root_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "path": "[\"t\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/path_key_missing.bin",
+      "bytes": 13,
+      "expected_status": 400,
+      "expected_code": "SLICE_PATH_MISMATCH",
+      "expected_offset": 3,
+      "description": "path hop 'missing' is not a key of the root map",
+      "post_params": {
+        "request_id": "sample-slice-path-miss",
+        "root": "sample-bad-root",
+        "root_hash": "86e2200fbf8c201bc78c7ca68d6d7bea12eb2d2f33652f2ecbacbd5132c9a90e",
+        "path": "[\"missing\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/final_not_tag.bin",
+      "bytes": 7,
+      "expected_status": 400,
+      "expected_code": "SLICE_PATH_MISMATCH",
+      "expected_offset": 6,
+      "description": "final path hop 'a' selects uint 1 rather than a Tag 42 ref",
+      "post_params": {
+        "request_id": "sample-slice-final-plain",
+        "root": "sample-bad-root",
+        "root_hash": "eb989b4a620fd259ae02181bdab4fc3eb6dc6b45eb7322999bb1416bce318926",
+        "path": "[\"a\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/dangling_subtree.bin",
+      "bytes": 83,
+      "expected_status": 400,
+      "expected_code": "DANGLING_CHILD",
+      "expected_offset": 47,
+      "description": "subtree block's Tag 42 names a child missing from the slice",
+      "post_params": {
+        "request_id": "sample-slice-dangling",
+        "root": "sample-bad-root",
+        "root_hash": "a984989ef89591db7c96d75d3b67701cec5898f70149f4a803172f54089b5cfc",
+        "path": "[\"t\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/duplicate_block.bin",
+      "bytes": 52,
+      "expected_status": 400,
+      "expected_code": "DUPLICATE_BLOCK",
+      "expected_offset": 47,
+      "description": "the target block Tmin appears twice in the package",
+      "post_params": {
+        "request_id": "sample-slice-dup",
+        "root": "sample-bad-root",
+        "root_hash": "72c14853e4b1ff8cecbc39cf733a1e0fe04e53b796eddfd83b5c9677a509af53",
+        "path": "[\"t\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/extra_block.bin",
+      "bytes": 55,
+      "expected_status": 400,
+      "expected_code": "SLICE_EXTRA_BLOCK",
+      "expected_offset": 47,
+      "description": "an unrelated block follows the child-first subtree section",
+      "post_params": {
+        "request_id": "sample-slice-extra",
+        "root": "sample-bad-root",
+        "root_hash": "72c14853e4b1ff8cecbc39cf733a1e0fe04e53b796eddfd83b5c9677a509af53",
+        "path": "[\"t\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    },
+    {
+      "file": "slice/malformed/chain_discontinuity.bin",
+      "bytes": 57,
+      "expected_status": 400,
+      "expected_code": "SLICE_PATH_MISMATCH",
+      "expected_offset": 9,
+      "description": "path crosses to P1 but the next chain block is a different block",
+      "post_params": {
+        "request_id": "sample-slice-chain-break",
+        "root": "sample-bad-root",
+        "root_hash": "879bb95687da2818d947b0e67992f975b43f481dc2d472192710b407f4606055",
+        "path": "[\"link\",\"x\"]",
+        "max_block_bytes": "1048576",
+        "max_depth": "64"
+      }
+    }
+  ]
+}

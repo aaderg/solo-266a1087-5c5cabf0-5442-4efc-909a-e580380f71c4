@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -34,6 +35,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from cborio import HASH_LEN
+from slice import resolve_route
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -96,6 +98,7 @@ class ParsedBlock:
     size: int
     part_path: str
     refs: list[tuple]  # (child digest, tag offset, bstr offset)
+    start_offset: int = 0    # 0-based offset of the block's first byte in body
 
 
 class RootNotFound(Exception):
@@ -335,6 +338,227 @@ class Storage:
         with self.lock:
             self._pins.pop(pin_id, None)
             return self._gc_locked()
+
+    # -- slices (/slice) ---------------------------------------------------
+
+    def _resolve_root_key_locked(self, key: str) -> Optional[sqlite3.Row]:
+        """A /slice ``root`` key is either a root name or, for recovery by
+        root digest, a 64-hex SHA-256 matching a current root tip."""
+        row = self.conn.execute("SELECT * FROM roots WHERE name=?",
+                                 (key,)).fetchone()
+        if row is not None:
+            return row
+        if isinstance(key, str) and re.fullmatch(r"[0-9a-fA-F]{64}", key):
+            row = self.conn.execute("SELECT * FROM roots WHERE tip_sha=?",
+                                    (key.lower(),)).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    def resolve_root_key(self, key: str) -> Optional[dict]:
+        with self.lock:
+            row = self._resolve_root_key_locked(key)
+            return dict(row) if row is not None else None
+
+    def prepare_slice_export(self, root_key: str, path: list) -> Optional[dict]:
+        """Resolve a /slice plan and atomically pin every block the frozen
+        d9d9f8 stream will emit.  Returns None when the root key is unknown
+        (the handler maps that to 404); path mismatches raise CborError."""
+        with self.lock:
+            row = self._resolve_root_key_locked(root_key)
+            if row is None:
+                return None
+            origin_sha = row["tip_sha"]
+
+            def opener(sha: str) -> Optional[str]:
+                if self.block_exists(sha):  # RLock re-entrant here
+                    return self.block_path(sha)
+                return None
+
+            route = resolve_route(origin_sha, path, opener)
+            chain = route.chain_shas
+            target = route.target_sha
+            # The subtree section is the target's complete closure in the same
+            # persistent first-seen child-first order as a normal export.
+            reachable = self.reachable_set([target])
+            sub_order = self._ordered_locked(reachable)
+            if target not in sub_order:  # defensive: target is its own tip
+                sub_order = [target] + sub_order
+
+            all_shas = list(dict.fromkeys(list(chain) + list(sub_order)))
+            pid = uuid.uuid4().hex
+            self._pins[pid] = set(all_shas)
+            chain_items = self._items_with_sizes_locked(chain)
+            sub_items = self._items_with_sizes_locked(sub_order)
+            return {
+                "pin_id": pid,
+                "root_name": row["name"],
+                "root_key": root_key,
+                "origin_hash": origin_sha,
+                "target_hash": target,
+                "chain": chain_items,
+                "subtree": sub_items,
+                "route": route.to_dict(),
+                "path": path,
+            }
+
+    def finish_pin(self, pin_id: str) -> dict:
+        """Release a slice/export pin and reclaim (same as finish_export)."""
+        return self.finish_export(pin_id)
+
+    def commit_slice(self, *, request_id: str, root: str, descriptor: dict,
+                     sub_blocks: list[ParsedBlock], chain_count: int,
+                     origin_root_hash: str, target_sha: str, path: list,
+                     receipt_builder) -> dict:
+        """Adopt only the slice's subtree blocks (the ancestor chain is never
+        stored), bind the destination root to the subtree tip, allocate the
+        next monotonic commit number and persist the idempotent receipt."""
+        with self.lock:
+            existing = self.conn.execute(
+                "SELECT receipt_json FROM receipts WHERE request_id=?",
+                (request_id,)).fetchone()
+            if existing is not None:
+                return {"replay": True,
+                        "receipt": json.loads(existing["receipt_json"])}
+
+            new_count = 0
+            dedup_count = 0
+            hashes: list[str] = []
+            order_for: dict[str, int] = {}
+            dirs_to_fsync: set[str] = set()
+            order_row = self.conn.execute(
+                "SELECT COALESCE(MAX(first_order), 0) + 1 AS nxt FROM blocks"
+            ).fetchone()
+            next_order = int(order_row["nxt"])
+            for pb in sub_blocks:
+                hashes.append(pb.sha)
+                row = self.conn.execute(
+                    "SELECT sha, size FROM blocks WHERE sha=?", (pb.sha,)).fetchone()
+                final = self.block_path(pb.sha)
+                if row is not None:
+                    dedup_count += 1
+                    try:
+                        if os.path.exists(pb.part_path):
+                            os.unlink(pb.part_path)
+                    except OSError:
+                        pass
+                    continue
+                shard_dir = os.path.dirname(final)
+                os.makedirs(shard_dir, exist_ok=True)
+                adopted = False
+                if os.path.exists(final):
+                    try:
+                        if os.path.getsize(final) == pb.size:
+                            os.unlink(pb.part_path)
+                            adopted = True
+                    except OSError:
+                        pass
+                if not adopted:
+                    os.replace(pb.part_path, final)
+                    dirs_to_fsync.add(shard_dir)
+                order_for[pb.sha] = next_order
+                next_order += 1
+                new_count += 1
+            for d in dirs_to_fsync:
+                self.fsync_dir(d)
+
+            seq_row = self.conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM commits").fetchone()
+            seq = int(seq_row["next"])
+            ts = now_iso()
+
+            receipt = receipt_builder(seq, new_count, dedup_count, hashes)
+            receipt["request_id"] = request_id
+            receipt["request_no"] = request_id
+            receipt["request_number"] = request_id
+            receipt["req_id"] = request_id
+            receipt["root"] = root
+            receipt["root_name"] = root
+            receipt["commit"] = seq
+            receipt["commit_number"] = seq
+            receipt["seq"] = seq
+            receipt["commit_seq"] = seq
+            receipt["revision"] = seq
+            receipt["commit_id"] = seq
+            receipt["kind"] = "slice"
+            receipt["slice"] = True
+            receipt["slice_format"] = "d9d9f8"
+            # root_hash echoes the slice's declared origin root digest (the
+            # first chain block); the bound destination tip is the subtree
+            # target block and is exposed under tip/target aliases.
+            receipt["root_hash"] = origin_root_hash
+            receipt["root_hash_param"] = origin_root_hash
+            receipt["chain_root_hash"] = origin_root_hash
+            receipt["origin_root_hash"] = origin_root_hash
+            receipt["root_sha256"] = origin_root_hash
+            receipt["root_digest"] = origin_root_hash
+            receipt["tip_sha256"] = target_sha
+            receipt["tip_sha"] = target_sha
+            receipt["tip_sha256_bound"] = target_sha
+            receipt["target_hash"] = target_sha
+            receipt["subtree_root_hash"] = target_sha
+            receipt["slice_target"] = target_sha
+            receipt["path"] = path
+            receipt["path_json"] = json.dumps(path, ensure_ascii=False,
+                                              separators=(",", ":"))
+            receipt["chain_block_count"] = chain_count
+            receipt["chain_blocks"] = chain_count
+            receipt["subtree_block_count"] = len(sub_blocks)
+            receipt["subtree_blocks"] = len(sub_blocks)
+            receipt["block_count"] = len(sub_blocks)
+            receipt["blocks"] = len(sub_blocks)
+            receipt["uploaded_blocks"] = len(sub_blocks)
+            receipt["new_blocks"] = new_count
+            receipt["added_blocks"] = new_count
+            receipt["dedup_blocks"] = dedup_count
+            receipt["deduplicated"] = dedup_count
+            receipt["hashes"] = hashes
+            receipt["block_hashes"] = hashes
+            receipt["created_at"] = ts
+            receipt["idempotent_replay"] = False
+            receipt_json = json.dumps(receipt, ensure_ascii=False,
+                                      separators=(",", ":"))
+            descriptor_json = json.dumps(descriptor, ensure_ascii=False,
+                                         sort_keys=True, separators=(",", ":"))
+
+            try:
+                self.conn.execute("BEGIN")
+                for pb in sub_blocks:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO blocks(sha, size, first_order, created_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (pb.sha, pb.size, order_for.get(pb.sha, 0), ts))
+                    for ordinal, ref in enumerate(pb.refs):
+                        child_digest = ref[0]
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO block_refs(block_sha, ordinal, child_sha) "
+                            "VALUES (?, ?, ?)",
+                            (pb.sha, ordinal, child_digest.hex()))
+                self.conn.execute(
+                    "INSERT INTO roots(name, tip_sha, current_seq, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET tip_sha=excluded.tip_sha, "
+                    "current_seq=excluded.current_seq, updated_at=excluded.updated_at",
+                    (root, target_sha, seq, ts, ts))
+                self.conn.execute(
+                    "INSERT INTO commits(seq, request_id, root, tip_sha, block_count, "
+                    "new_blocks, dedup_blocks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (seq, request_id, root, target_sha, len(sub_blocks),
+                     new_count, dedup_count, ts))
+                self.conn.execute(
+                    "INSERT INTO receipts(request_id, descriptor, receipt_json, seq, "
+                    "created_at) VALUES (?, ?, ?, ?, ?)",
+                    (request_id, descriptor_json, receipt_json, seq, ts))
+                self.conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+            return {"replay": False, "receipt": receipt,
+                    "receipt_json": receipt_json, "seq": seq}
 
     def all_root_tips_ordered(self) -> list[tuple[str, str]]:
         with self.lock:

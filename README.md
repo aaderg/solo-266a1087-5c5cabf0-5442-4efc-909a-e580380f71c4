@@ -12,7 +12,11 @@ SHA-256, binds the last block of each accepted upload to a named root,
 issues monotonic commit numbers with idempotent request receipts, and
 supports child-first frozen exports plus pin-aware garbage collection so a
 slow export can survive a concurrent root deletion without losing shared
-blocks or breaking the stream.
+blocks or breaking the stream.  The `GET/POST /slice` pair adds
+**subtree recovery by root digest + JSON path**: a `d9 d9 f8` package
+carries the root→target-parent ancestor chain followed by the target
+subtree's self-contained child-first closure, so a recovery peer can import
+just the subtree without the side branches the ancestor blocks reference.
 
 ## Run with Docker Compose
 
@@ -170,6 +174,102 @@ Empty repository export is exactly the three magic bytes `d9 d9 f7`,
 stable across repeated calls; exporting an exported stream into a fresh
 store and re-exporting yields byte-identical output.
 
+### Slice export / import (`/slice`, subtree recovery)
+
+The whole-tree export is not enough when a recovery peer only needs one
+subtree named by a root digest: sending the ancestor blocks and the subtree
+separately through `/upload` is rejected because ancestor blocks reference
+side branches that were not sent.  `/slice` packages exactly the path chain
+plus the requested subtree in a distinct `d9 d9 f8` stream.
+
+```
+SLICE_MAGIC := d9 d9 f8            # CBOR tag 55800 prefix (distinguishes slices)
+slice       := SLICE_MAGIC chain subtree
+chain       := B0 B1 ... Bk        # root-tip block .. block holding the final hop,
+                                   # in the order the path crosses Tag 42 edges
+subtree     := T-closure blocks   # child-first, deduplicated, self-contained
+```
+
+`GET /slice` takes:
+
+- `root` — a root **name** (same as `GET /export?root=`) or a 64-hex SHA-256
+  matching a current root tip (recovery by root digest).  Missing or unknown
+  root returns `404 ROOT_NOT_FOUND`;
+- `path` — a **non-empty JSON array**, e.g.
+  `?path=["tree",7,1,true,"final"]`.  Each hop is a string or boolean map key,
+  an integer map key (unsigned or negative) when the current item is a map,
+  or a non-negative integer array index when it is an array.  The walk follows
+  Tag 42 across block boundaries; the final hop must select a Tag-42
+  reference to an existing child block (the subtree root `T`).  Malformed
+  parameters or an unresolved/mismatched path return `400 SLICE_BAD_PATH` /
+  `SLICE_PATH_MISMATCH` with a reason (and `path_index` / block context).
+
+The response is the frozen `d9d9f8` stream described above: the ancestor
+chain is emitted root→target-parent in crossing order, then the target
+closure in persistent first-seen child-first deduped order.  A pin is
+registered atomically with the plan, so a concurrent root delete/GC cannot
+alter or reclaim the stream; bytes are streamed in 64 KiB chunks through
+file cursors with constant memory.  Response headers include
+`X-Root-Hash` (the chain's first block digest), `X-Target-Hash`,
+`X-Chain-Blocks` and `X-Subtree-Blocks`.  Route aliases:
+`/api/v1/slice`, `/roots/{name}/slice`, `/slice/{root}`; parameter aliases
+include `root_name`, `root_hash`, `path_json`, `slice_path`.
+
+```
+GET /slice?root=snap-1&path=%5B%22tree%22%2C%22branch%22%2C0%5D
+Content-Type: application/cbor
+<body: d9d9f8 + R + ... + target-parent + <subtree child-first>>
+```
+
+`POST /slice` accepts that package (raw body, the same query/`X-*`/JSON
+envelope/multipart parameter transports as `/upload`) with
+`request_id`, `root` (the **destination** root name), `root_hash`
+(the SHA-256 of the first chain block, i.e. the origin root digest),
+`path` (the identical JSON array) and the original `max_block_bytes` /
+`max_depth` limits.  It enforces the same strict deterministic-CBOR encoding
+rules while scanning every block, then verifies:
+
+- the magic is exactly `d9d9f8` (`BAD_MAGIC`, offset 0);
+- the first block's digest equals `root_hash` (`SLICE_ROOT_HASH_MISMATCH`,
+  offset at the first block);
+- the path is continuous with the chain prefix: every intermediate Tag-42
+  cross must name the immediately following chain block, and the final hop
+  must name the last subtree block (`SLICE_PATH_MISMATCH` with the tag's
+  body offset);
+- the subtree section is **closed** (every Tag-42 ref inside it points into
+  the section; otherwise `DANGLING_CHILD` at the tag offset), contains **no
+  duplicate blocks** (`DUPLICATE_BLOCK` at the second occurrence), **no
+  leftover blocks** unreachable from the target (`SLICE_EXTRA_BLOCK` at the
+  block offset), and is child-first (`SLICE_SUBTREE_ORDER` at the offending
+  tag);
+- encoding violations, truncation and limit breaches carry the same codes
+  and 0-based body offsets as `/upload`.
+
+Rejections are atomic: nothing is stored, the commit sequence does not
+advance and the server stays up.  On success the **ancestor chain is not
+cataloged** (its side-branch refs are intentionally allowed to dangle); only
+the deduplicated subtree blocks are adopted and the destination `root` is
+bound to the subtree target tip `T`.  The receipt is the same rich shape as
+`/upload` plus `kind:"slice"`, `root_hash` echoing the origin digest,
+`target_hash`/`tip_sha256` = `T`, `path`, `chain_block_count` and
+`subtree_block_count`, and allocates the next globally monotonic commit
+number.  The same `request_id` with an identical normalized request and body
+returns the original receipt with `X-Idempotent-Replay: 1` (also across
+restarts); any changed parameter or body returns `409 REQUEST_CONFLICT`.
+
+Round-trip property: exporting a slice from a source store and POSTing the
+bytes into an empty store yields a root whose normal `GET /roots/{root}/export`
+is byte-identical to `d9d9f7` followed by the slice's subtree section.
+
+The shipped sample pack under `samples/slice/` contains a five-hop
+multi-block bundle (`multihop_deep.slice` + its child-first source stream,
+exercising string/integer/boolean keys, an array index, three Tag-42 crosses
+and excluded side branches), a minimal one-hop bundle and twelve malformed
+slice packages with `samples/slice_manifest.json` (expected code and absolute
+offset); `selftest/verify_slice.py` exercises the full contract including
+slow-stream-vs-delete pinning, abort reclaim, SIGKILL receipt continuity and
+RSS bounds.
+
 ## Concurrency, reclamation and durability
 
 - A global write lock serializes commit/delete/GC metadata transactions;
@@ -196,18 +296,28 @@ store and re-exporting yields byte-identical output.
 
 - `samples/` contains a generated diamond shared subtree, a chain, an empty
   magic-only stream and 20 malformed cases with `manifest.json`
-  (`python3 samples/make_samples.py` regenerates them).
+  (`python3 samples/make_samples.py` regenerates them).  `samples/slice/`
+  adds the `/slice` pack: a five-hop multi-block `d9d9f8` bundle
+  (`multihop_deep.slice`) with its child-first source stream, a minimal
+  one-hop bundle and 12 malformed slice packages described by
+  `samples/slice_manifest.json` (codes and absolute offsets).
 - `selftest/` contains stdlib-only verification harnesses that launch the
   real server:
   - `python3 selftest/smoke.py` — quick end-to-end smoke;
-  - `python3 selftest/verify_functional.py` — 89 functional/alias/interop
+  - `python3 selftest/verify_functional.py` — 82 functional/alias/interop
     checks (uses the optional `cbor2` wheel under `/tmp/refcbor/wheel` if
     present for RFC cross-validation);
   - `python3 selftest/verify_resilience.py` — 65 checks: slow export vs
     delete/GC/disk bound, abort pin release, SIGKILL x3 restarts, receipt
     replay, commit continuation, mid-upload kill reuse, RSS scale;
+  - `python3 selftest/verify_slice.py` — 80+ `/slice` checks: multi-hop
+    paths with string/int/negative-int/bool keys and array indices,
+    d9d9f8 layout/byte-exactness, aliases and 404/400 cases, POST
+    validation offsets, empty-store re-import consistency, replay/409,
+    SIGKILL receipt continuity and seq continuation, slow slice vs
+    delete/GC pinning, abort reclaim and RSS;
   - `python3 selftest/check_samples.py` — validates every manifest sample
-    against a live server.
+    (upload pack **and** slice pack) against a live server.
 
 ## Layout
 
@@ -215,8 +325,11 @@ store and re-exporting yields byte-identical output.
 Dockerfile  docker-compose.yml  .dockerignore  README.md
 blockstore/
   cborio.py     streaming strict CBOR scanner + canonical encoder
-  storage.py    SQLite catalog, content files, reachability, pins, GC
-  server.py     ThreadingHTTPServer routing, upload pipeline, export
-samples/        shared-subtree + malformed fixtures and manifest
-selftest/       verification harnesses (not part of the image)
+  slice.py      d9d9f8 path grammar, file-cursor CBOR navigation,
+                slice route resolution + POST bundle validation
+  storage.py    SQLite catalog, content files, reachability, pins, GC,
+                slice snapshots and slice-only commits
+  server.py     ThreadingHTTPServer routing, upload/slice pipelines, exports
+samples/        shared-subtree + malformed fixtures, slice pack and manifests
+selftest/        verification harnesses (not part of the image)
 ```
